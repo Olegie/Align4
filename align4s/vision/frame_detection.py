@@ -1,8 +1,9 @@
-"""Fast and conservative rectangular frame detection using OpenCV."""
+"""Robust rectangular frame detection using OpenCV."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import combinations
 from typing import Optional
 
 import cv2
@@ -16,6 +17,7 @@ class DetectionResult:
     points: np.ndarray
     confidence: float
     used_fallback: bool
+    strategy: str
 
 
 def _resize_for_detection(image: np.ndarray, max_side: int = 1600) -> tuple[np.ndarray, float]:
@@ -29,6 +31,30 @@ def _resize_for_detection(image: np.ndarray, max_side: int = 1600) -> tuple[np.n
         interpolation=cv2.INTER_AREA,
     )
     return resized, scale
+
+
+def _line_intersection(line_a: np.ndarray, line_b: np.ndarray) -> Optional[np.ndarray]:
+    x1, y1, x2, y2 = line_a.astype(np.float32)
+    x3, y3, x4, y4 = line_b.astype(np.float32)
+    denominator = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4)
+    if abs(float(denominator)) < 1e-6:
+        return None
+
+    det_a = x1 * y2 - y1 * x2
+    det_b = x3 * y4 - y3 * x4
+    px = (det_a * (x3 - x4) - (x1 - x2) * det_b) / denominator
+    py = (det_a * (y3 - y4) - (y1 - y2) * det_b) / denominator
+    return np.array([px, py], dtype=np.float32)
+
+
+def _normalize_line(line: np.ndarray) -> tuple[float, float]:
+    x1, y1, x2, y2 = line.astype(np.float32)
+    dx = float(x2 - x1)
+    dy = float(y2 - y1)
+    angle = abs(float(np.degrees(np.arctan2(dy, dx))))
+    angle = min(angle, 180.0 - angle)
+    length = float(np.hypot(dx, dy))
+    return angle, length
 
 
 def _generate_binary_masks(gray: np.ndarray) -> list[np.ndarray]:
@@ -62,7 +88,14 @@ def _generate_binary_masks(gray: np.ndarray) -> list[np.ndarray]:
     gradient = cv2.morphologyEx(blurred, cv2.MORPH_GRADIENT, kernel)
     gradient_edges = cv2.Canny(gradient, 20, 80)
 
-    return [edges, adaptive, otsu, gradient_edges]
+    # Sobel magnitude catches long clean borders even when Canny breaks them.
+    sobel_x = cv2.Sobel(blurred, cv2.CV_32F, 1, 0, ksize=3)
+    sobel_y = cv2.Sobel(blurred, cv2.CV_32F, 0, 1, ksize=3)
+    magnitude = cv2.magnitude(sobel_x, sobel_y)
+    magnitude = cv2.normalize(magnitude, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+    _, sobel_mask = cv2.threshold(magnitude, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+
+    return [edges, adaptive, otsu, gradient_edges, sobel_mask]
 
 
 def _refine_corners(quad: np.ndarray, gray: np.ndarray, edge_map: np.ndarray) -> np.ndarray:
@@ -162,6 +195,70 @@ def _extract_candidates(masks: list[np.ndarray], min_area: float) -> list[np.nda
     return unique_candidates
 
 
+def _extract_line_candidates(gray: np.ndarray, edge_map: np.ndarray, min_area: float) -> list[np.ndarray]:
+    height, width = gray.shape[:2]
+    min_length = max(40, int(round(min(width, height) * 0.25)))
+    max_gap = max(12, int(round(min(width, height) * 0.04)))
+
+    line_segments = cv2.HoughLinesP(
+        edge_map,
+        1,
+        np.pi / 180.0,
+        threshold=80,
+        minLineLength=min_length,
+        maxLineGap=max_gap,
+    )
+    if line_segments is None:
+        return []
+
+    horizontals: list[np.ndarray] = []
+    verticals: list[np.ndarray] = []
+    for segment in line_segments.reshape(-1, 4):
+        angle, length = _normalize_line(segment)
+        if length < min_length:
+            continue
+        if angle <= 20.0:
+            horizontals.append(segment.astype(np.float32))
+        elif angle >= 70.0:
+            verticals.append(segment.astype(np.float32))
+
+    candidates: list[np.ndarray] = []
+    for top, bottom in combinations(horizontals[:20], 2):
+        top_y = min(float(top[1]), float(top[3]), float(top[1] + top[3]) / 2.0)
+        bottom_y = max(float(bottom[1]), float(bottom[3]), float(bottom[1] + bottom[3]) / 2.0)
+        if bottom_y - top_y < height * 0.15:
+            continue
+
+        for left, right in combinations(verticals[:20], 2):
+            left_x = min(float(left[0]), float(left[2]), float(left[0] + left[2]) / 2.0)
+            right_x = max(float(right[0]), float(right[2]), float(right[0] + right[2]) / 2.0)
+            if right_x - left_x < width * 0.15:
+                continue
+
+            tl = _line_intersection(top, left)
+            tr = _line_intersection(top, right)
+            br = _line_intersection(bottom, right)
+            bl = _line_intersection(bottom, left)
+            if any(pt is None for pt in (tl, tr, br, bl)):
+                continue
+
+            quad = np.vstack([tl, tr, br, bl]).astype(np.float32)
+            if np.any(quad[:, 0] < -width * 0.1) or np.any(quad[:, 0] > width * 1.1):
+                continue
+            if np.any(quad[:, 1] < -height * 0.1) or np.any(quad[:, 1] > height * 1.1):
+                continue
+
+            try:
+                candidates.append(ensure_valid_quadrilateral(quad, min_area=min_area))
+            except ValueError:
+                continue
+
+            if len(candidates) >= 24:
+                return candidates
+
+    return candidates
+
+
 def _sample_line(image: np.ndarray, start: np.ndarray, end: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     height, width = image.shape[:2]
     length = int(max(abs(float(end[0] - start[0])), abs(float(end[1] - start[1])), 2))
@@ -188,7 +285,24 @@ def _candidate_score(quad: np.ndarray, gray: np.ndarray, edge_map: np.ndarray) -
     if area_ratio > 0.95 or area_ratio < 0.05:
         return -1.0
 
-    center = quad.mean(axis=0)
+    ordered = ensure_valid_quadrilateral(quad)
+    edge_lengths = np.array(
+        [
+            np.linalg.norm(ordered[1] - ordered[0]),
+            np.linalg.norm(ordered[2] - ordered[1]),
+            np.linalg.norm(ordered[2] - ordered[3]),
+            np.linalg.norm(ordered[3] - ordered[0]),
+        ],
+        dtype=np.float32,
+    )
+    if np.any(edge_lengths < 8.0):
+        return -1.0
+
+    pair_ratio_a = float(min(edge_lengths[0], edge_lengths[2]) / max(edge_lengths[0], edge_lengths[2]))
+    pair_ratio_b = float(min(edge_lengths[1], edge_lengths[3]) / max(edge_lengths[1], edge_lengths[3]))
+    shape_score = (pair_ratio_a + pair_ratio_b) * 0.5
+
+    center = ordered.mean(axis=0)
     image_center = np.array([width / 2.0, height / 2.0], dtype=np.float32)
     center_distance = float(np.linalg.norm(center - image_center))
     max_center_distance = max(1.0, float(np.linalg.norm(image_center)))
@@ -196,25 +310,54 @@ def _candidate_score(quad: np.ndarray, gray: np.ndarray, edge_map: np.ndarray) -
 
     border_distances = np.stack(
         [
-            quad[:, 0],
-            quad[:, 1],
-            (width - 1) - quad[:, 0],
-            (height - 1) - quad[:, 1],
+            ordered[:, 0],
+            ordered[:, 1],
+            (width - 1) - ordered[:, 0],
+            (height - 1) - ordered[:, 1],
         ],
         axis=1,
     ).min(axis=1)
-    margin = max(4.0, min(width, height) * 0.01)
-    # Penalty for being too close to the edge
-    if int(np.sum(border_distances <= margin)) >= 2:
+    margin = max(6.0, min(width, height) * 0.03)
+    # Strong penalty for candidates that hug the photo edges.
+    touching_corners = int(np.sum(border_distances <= margin))
+    if touching_corners >= 2:
         border_score = 0.0
+    elif touching_corners == 1:
+        border_score = 0.2
     else:
         border_score = float(np.clip(border_distances.mean() / max(margin * 4.0, 1.0), 0.0, 1.0))
+
+    bbox_min = ordered.min(axis=0)
+    bbox_max = ordered.max(axis=0)
+    bbox_width = max(1.0, float(bbox_max[0] - bbox_min[0]))
+    bbox_height = max(1.0, float(bbox_max[1] - bbox_min[1]))
+    bbox_area_ratio = (bbox_width * bbox_height) / image_area
+
+    # Prefer the main object in the shot rather than a crop that spans nearly the whole photo.
+    if bbox_area_ratio > 0.82:
+        return -1.0
+
+    # Central artworks/documents are much more likely to be the user's target.
+    guide_w = width * 0.22
+    guide_h = height * 0.22
+    guide_x1 = (width - guide_w) * 0.5
+    guide_y1 = (height - guide_h) * 0.5
+    guide_x2 = guide_x1 + guide_w
+    guide_y2 = guide_y1 + guide_h
+    overlap_w = max(0.0, min(float(bbox_max[0]), guide_x2) - max(float(bbox_min[0]), guide_x1))
+    overlap_h = max(0.0, min(float(bbox_max[1]), guide_y2) - max(float(bbox_min[1]), guide_y1))
+    guide_overlap = (overlap_w * overlap_h) / max(1.0, guide_w * guide_h)
+
+    # Best default target is a medium-to-large centered frame, not the whole scene.
+    area_target = 0.28
+    area_spread = 0.22
+    target_area_score = float(np.exp(-((bbox_area_ratio - area_target) / area_spread) ** 2))
 
     edge_strengths = []
     contrast_strengths = []
     for index in range(4):
-        start = quad[index]
-        end = quad[(index + 1) % 4]
+        start = ordered[index]
+        end = ordered[(index + 1) % 4]
         xs, ys = _sample_line(scored_edges, start, end)
         edge_strengths.append(float(scored_edges[ys, xs].mean()) / 255.0)
 
@@ -224,7 +367,7 @@ def _candidate_score(quad: np.ndarray, gray: np.ndarray, edge_map: np.ndarray) -
             continue
         normal = np.array([-side[1], side[0]], dtype=np.float32) / side_norm
         midpoint = (start + end) * 0.5
-        if np.dot(normal, quad.mean(axis=0) - midpoint) > 0:
+        if np.dot(normal, ordered.mean(axis=0) - midpoint) > 0:
             normal *= -1.0
 
         # Sample contrast over a slightly larger range (e.g. 3, 7, 12 pixels)
@@ -245,14 +388,47 @@ def _candidate_score(quad: np.ndarray, gray: np.ndarray, edge_map: np.ndarray) -
     # Prefer larger quadrilaterals (outer frames) over smaller ones (inner canvas).
     # We use a square root to make it less aggressive but still significant.
     # We also cap it to avoid preferring something that's just the whole image.
-    area_score = float(np.sqrt(area_ratio) * 2.5)
+    area_score = float(np.sqrt(area_ratio) * 1.6)
 
     # Final weighted score
     return (area_score +
-            center_score * 1.2 +
-            border_score * 1.0 +
+            center_score * 1.7 +
+            border_score * 1.8 +
+            guide_overlap * 2.4 +
+            target_area_score * 2.6 +
+            shape_score * 1.3 +
             edge_score * 3.5 +
             contrast_score * 3.0)
+
+
+def _detect_best_quad(working: np.ndarray) -> tuple[Optional[np.ndarray], float, str]:
+    gray = cv2.cvtColor(working, cv2.COLOR_BGR2GRAY)
+    masks = _generate_binary_masks(gray)
+    min_area = max(2500.0, working.shape[0] * working.shape[1] * 0.04)
+    candidates = _extract_candidates(masks, min_area=min_area)
+    edge_map = masks[0]
+    line_candidates = _extract_line_candidates(gray, edge_map, min_area=min_area)
+
+    best_score = -1.0
+    best_quad: Optional[np.ndarray] = None
+    best_strategy = "contour"
+    for strategy, candidate_list in (("contour", candidates), ("line", line_candidates)):
+        for candidate in candidate_list:
+            score = _candidate_score(candidate, gray, edge_map)
+            if score > best_score:
+                best_score = score
+                best_quad = candidate
+                best_strategy = strategy
+
+    if best_quad is None:
+        return None, -1.0, "fallback"
+
+    refined = _refine_corners(best_quad, gray, edge_map)
+    refined_score = _candidate_score(refined, gray, edge_map)
+    if refined_score >= best_score:
+        best_quad = refined
+        best_score = refined_score
+    return best_quad, best_score, best_strategy
 
 
 def detect_frame(image: np.ndarray) -> DetectionResult:
@@ -260,37 +436,30 @@ def detect_frame(image: np.ndarray) -> DetectionResult:
         raise ValueError("Image is empty.")
 
     original_height, original_width = image.shape[:2]
-    working, scale = _resize_for_detection(image)
-    gray = cv2.cvtColor(working, cv2.COLOR_BGR2GRAY)
-    masks = _generate_binary_masks(gray)
-    min_area = max(2500.0, working.shape[0] * working.shape[1] * 0.04) # Slightly lower min area
-    candidates = _extract_candidates(masks, min_area=min_area)
-
-    # edge_map is the first mask (Canny)
-    edge_map = masks[0]
-    best_score = -1.0
     best_quad: Optional[np.ndarray] = None
-    for candidate in candidates:
-        score = _candidate_score(candidate, gray, edge_map)
+    best_score = -1.0
+    best_strategy = "fallback"
+
+    for max_side in (1800, 1400, 1000):
+        working, scale = _resize_for_detection(image, max_side=max_side)
+        quad, score, strategy = _detect_best_quad(working)
+        if quad is None:
+            continue
+        if scale != 1.0:
+            quad = quad / scale
         if score > best_score:
             best_score = score
-            best_quad = candidate
+            best_quad = quad
+            best_strategy = strategy
 
-    # Adjusted confidence normalization: max score is now around 8.8
-    # We'll use 5.5 as a reasonable divisor for high confidence
-    confidence = float(np.clip(best_score / 5.5, 0.0, 1.0))
-    if best_quad is None or confidence < 0.45: # Slightly lower threshold for confidence
+    confidence = float(np.clip((best_score - 1.5) / 5.2, 0.0, 1.0))
+    if best_quad is None or confidence < 0.42:
         fallback = np.asarray(default_points(original_width, original_height), dtype=np.float32)
         fallback = np.asarray(clamp_points(fallback, original_width, original_height), dtype=np.float32)
-        return DetectionResult(points=fallback, confidence=confidence, used_fallback=True)
+        return DetectionResult(points=fallback, confidence=confidence, used_fallback=True, strategy="fallback")
 
-    # Local refinement of corners before scaling back
-    best_quad = _refine_corners(best_quad, gray, edge_map)
-
-    if scale != 1.0:
-        best_quad = best_quad / scale
     best_quad = np.asarray(clamp_points(best_quad, original_width, original_height), dtype=np.float32)
-    return DetectionResult(points=best_quad, confidence=confidence, used_fallback=False)
+    return DetectionResult(points=best_quad, confidence=confidence, used_fallback=False, strategy=best_strategy)
 
 
 def detect_frame_corners(image: np.ndarray) -> np.ndarray:

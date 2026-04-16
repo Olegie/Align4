@@ -1,3 +1,2 @@
 PyQt5>=5.15
 opencv-python>=4.8
-google-generativeai>=0.4.0

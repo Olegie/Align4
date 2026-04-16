@@ -9,7 +9,6 @@ import cv2
 from PyQt5.QtCore import QTimer, Qt, QUrl
 from PyQt5.QtGui import QImage, QPixmap, QDragEnterEvent, QDropEvent, QKeySequence, QColor, QPainter, QPen
 from PyQt5.QtWidgets import (
-    QComboBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -119,17 +118,17 @@ QSplitter::handle:hover {
     background-color: #cbd5e1;
 }
 
-QPushButton#ai_btn {
+QPushButton#expand_btn {
     background-color: #8b5cf6;
     color: #ffffff;
     border-color: #8b5cf6;
 }
 
-QPushButton#ai_btn:hover {
+QPushButton#expand_btn:hover {
     background-color: #7c3aed;
 }
 
-QPushButton#ai_btn:pressed {
+QPushButton#expand_btn:pressed {
     background-color: #6d28d9;
 }
 
@@ -184,7 +183,7 @@ class MainWindow(QMainWindow):
         self.apply_button = QPushButton("Refresh Preview")
         self.rotate_button = QPushButton("Rotate 90°")
         self.ai_expand_button = QPushButton("AI Expand")
-        self.ai_expand_button.setObjectName("ai_btn")
+        self.ai_expand_button.setObjectName("expand_btn")
         self.save_button = QPushButton("Save Result")
 
         self.reset_button.setEnabled(False)
@@ -199,14 +198,13 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(self.rotate_button)
         toolbar.addWidget(self.ai_expand_button)
         toolbar.addWidget(self.save_button)
-        
         toolbar.addStretch(1)
-        
+
         self.api_key_input = QLineEdit()
         self.api_key_input.setObjectName("api_key_input")
         self.api_key_input.setPlaceholderText("Gemini API Key...")
         self.api_key_input.setEchoMode(QLineEdit.Password)
-        self.api_key_input.setFixedWidth(150)
+        self.api_key_input.setFixedWidth(180)
         toolbar.addWidget(QLabel("API Key:"))
         toolbar.addWidget(self.api_key_input)
 
@@ -285,7 +283,7 @@ class MainWindow(QMainWindow):
     def ai_expand(self) -> None:
         if not self.image_view.has_image():
             return
-        
+
         api_key = self.api_key_input.text().strip()
         points = self.image_view.points()
         
@@ -294,18 +292,25 @@ class MainWindow(QMainWindow):
         is_outside = any(p[0] < 0 or p[0] > img_w or p[1] < 0 or p[1] > img_h for p in points)
         
         if not is_outside:
-            self.status_label.setText("Drag the blue points OUTSIDE the photo first to show where to expand!")
+            self.status_label.setText("Drag the blue points outside the photo first to show where AI should extend the image.")
+            return
+
+        if len(api_key) < 10:
+            self._show_error("Enter a valid Gemini API key before using AI Expand.")
             return
 
         # Start loading effect
         self._start_loading_effect()
-        self.status_label.setText("AI is expanding the photo... please wait.")
+        self.status_label.setText("AI is outpainting the new border areas... please wait.")
         self.ai_expand_button.setEnabled(False)
         QApplication.processEvents()
 
         try:
-            # Expand the source canvas permanently
-            new_source, new_points = self.engine.expand_aligned_result(api_key, points)
+            new_source, new_points = self.engine.expand_aligned_result(
+                points,
+                api_key=api_key,
+                use_ai=True,
+            )
             
             # Temporarily block signals to avoid status bar overwriting
             self.image_view.blockSignals(True)
@@ -316,10 +321,10 @@ class MainWindow(QMainWindow):
             # so we just need to refresh the preview label
             self._set_result_preview(self.engine.get_result())
             
-            self.status_label.setText("AI Expansion complete! The frame has been extended.")
+            self.status_label.setText("AI expansion complete. New outer regions were generated and the original center was preserved.")
         except Exception as exc:
-            self._show_error(f"AI Expansion failed: {str(exc)}")
-            self.status_label.setText("AI Expansion failed.")
+            self._show_error(f"AI expansion failed: {str(exc)}")
+            self.status_label.setText("AI expansion failed.")
             self._stop_loading_effect()
         finally:
             self.ai_expand_button.setEnabled(True)
@@ -403,7 +408,7 @@ class MainWindow(QMainWindow):
         self.apply_button.setEnabled(True)
         self.rotate_button.setEnabled(True)
         self.ai_expand_button.setEnabled(True)
-        self.status_label.setText(f"Opened: {self.current_image_path.name}")
+        self.status_label.setText(self._detection_status_message(self.current_image_path.name))
         self._schedule_preview()
 
     def reset_points(self) -> None:
@@ -464,6 +469,30 @@ class MainWindow(QMainWindow):
         self.save_button.setEnabled(True)
         height, width = result.shape[:2]
         self.status_label.setText(f"Live preview: {width} x {height}. Fine-tune the handles or save the result.")
+
+    def _detection_status_message(self, name: str) -> str:
+        confidence_pct = int(round(self.engine.detection_confidence * 100))
+        strategy_map = {
+            "contour": "contour AI",
+            "line": "line AI",
+            "fallback": "manual fallback",
+        }
+        strategy_label = strategy_map.get(self.engine.detection_strategy, self.engine.detection_strategy)
+
+        if self.engine.used_detection_fallback:
+            return (
+                f"Opened: {name}. Auto-detect was unsure ({confidence_pct}%), "
+                "so safe manual handles were placed."
+            )
+
+        if self.engine.detection_confidence >= 0.8:
+            tone = "Locked onto the frame strongly"
+        elif self.engine.detection_confidence >= 0.6:
+            tone = "Found a solid starting frame"
+        else:
+            tone = "Found a usable starting frame"
+
+        return f"Opened: {name}. {tone} via {strategy_label} ({confidence_pct}% confidence)."
 
     def _set_result_preview(self, image: np.ndarray) -> None:
         self._stop_loading_effect()
